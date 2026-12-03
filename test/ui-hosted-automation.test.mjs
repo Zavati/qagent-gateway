@@ -173,6 +173,90 @@ test('standalone UI batch publishes durable wakeup; failed wake recovers and con
   assert.equal(attempts, 2); assert.equal(f.db.sqlite.prepare('SELECT status FROM ui_execution_dispatches').get().status, 'ACCEPTED');
 });
 
+test('accepted runner failure remains visible without changing dispatch semantics or claiming work; recovery clears it', async () => {
+  const f = await fixture(), first = await f.create({ ...f.input, api: null }), batchId = first.ui.batch.batchId, logs = [];
+  f.env.UI_RUNNER_DISPATCH_SECRET = 'dispatch-secret-for-local-tests-1234567890123456';
+  let receipt = { phase: 'ACCEPTED', stage: 'GATEWAY_RECONCILIATION', attempts: 0, runtimeRunning: false,
+    runtimePhase: null, gatewayTransport: 'SERVICE_BINDING', lastError: 'UI_RUNNER_GATEWAY_RECONCILIATION_FAILED',
+    lastErrorDetails: { stage: 'GATEWAY_RECONCILIATION', httpStatus: 401, upstreamCode: 'UI_EXECUTION_AUTH_INVALID' } };
+  f.env.UI_RUNNER = { fetch: async () => Response.json({ status: 'ok', data: { accepted: true, batchId, ...receipt } }, { status: 202 }) };
+  const dispatch = () => dispatchUiBatch(f.env, scope, batchId, { ...f.common, now: f.now(), log: entry => logs.push(entry) });
+  assert.deepEqual(await dispatch(), { accepted: true, code: null });
+  const row = f.db.sqlite.prepare('SELECT * FROM ui_execution_dispatches WHERE batch_id=?').get(batchId);
+  assert.equal(row.status, 'ACCEPTED'); assert.equal(row.last_error, receipt.lastError);
+  assert.equal(row.next_attempt_at, f.now() + 60000); assert.equal(row.lease_token, null);
+  const detail = await uiExecutionDetail(f.env, new UiExecutionRepository(f.env), scope, batchId, f.now());
+  assert.equal(detail.hosting.lastError, receipt.lastError);
+  assert.equal(detail.counts.queued, 1); assert.equal(detail.counts.running, 0);
+  assert.equal(f.db.sqlite.prepare('SELECT COUNT(claimed_at) AS n FROM ui_execution_items').get().n, 0);
+  assert.deepEqual(logs[0], { event: 'ui.runner.dispatch.receipt', batchId, phase: 'ACCEPTED', stage: 'GATEWAY_RECONCILIATION',
+    runtimePhase: null, gatewayTransport: 'SERVICE_BINDING', runnerAttempts: 0, runtimeRunning: false, lastError: receipt.lastError, lastErrorDetails: receipt.lastErrorDetails });
+  f.advance(60000);
+  receipt = { phase: 'RUNNING', stage: 'RUNTIME_STATUS', attempts: 1, runtimeRunning: true, runtimePhase: 'RUNNING', gatewayTransport: 'PUBLIC_FETCH', lastError: null, lastErrorDetails: null };
+  assert.deepEqual(await dispatch(), { accepted: true, code: null });
+  const recovered = f.db.sqlite.prepare('SELECT * FROM ui_execution_dispatches WHERE batch_id=?').get(batchId);
+  assert.equal(recovered.status, 'ACCEPTED'); assert.equal(recovered.last_error, null); assert.equal(recovered.attempts, 2);
+  assert.equal(recovered.next_attempt_at, f.now() + 60000); assert.equal(logs[1].lastError, null);
+  assert.equal(logs[1].gatewayTransport, 'PUBLIC_FETCH');
+});
+
+test('runner receipt diagnostics allowlist fields and sanitize malformed errors without storing raw data', async () => {
+  const f = await fixture(), first = await f.create({ ...f.input, api: null }), batchId = first.ui.batch.batchId, logs = [];
+  f.env.UI_RUNNER_DISPATCH_SECRET = 'dispatch-secret-for-local-tests-1234567890123456';
+  let lastError = 'Authorization: Bearer ' + f.token;
+  f.env.UI_RUNNER = { fetch: async () => Response.json({ status: 'ok', data: { accepted: true, batchId, lastError,
+    phase: f.token, stage: f.token, runtimePhase: f.token, gatewayTransport: f.token, attempts: -1, runtimeRunning: f.token, token: f.token,
+    lastErrorDetails: { stage: f.token, httpStatus: 900, upstreamCode: f.token, message: f.token },
+    lastContainerExit: { message: f.token } } }, { status: 202 }) };
+  for (const invalid of [lastError, { message: f.token }, 123, ['UI_EXECUTION_AUTH_INVALID'], 'A'.repeat(129)]) {
+    lastError = invalid;
+    assert.deepEqual(await dispatchUiBatch(f.env, scope, batchId, { ...f.common, now: f.now(), log: entry => logs.push(entry) }), { accepted: true, code: null });
+    assert.equal(f.db.sqlite.prepare('SELECT last_error FROM ui_execution_dispatches WHERE batch_id=?').get(batchId).last_error, 'UI_RUNNER_HOSTING_UNAVAILABLE');
+    f.advance(60000);
+  }
+  assert.deepEqual(logs[0], { event: 'ui.runner.dispatch.receipt', batchId, phase: null, stage: null, runtimePhase: null,
+    gatewayTransport: null, runnerAttempts: null, runtimeRunning: null, lastError: 'UI_RUNNER_HOSTING_UNAVAILABLE', lastErrorDetails: { stage: null } });
+  assert.ok(!JSON.stringify(logs).includes(f.token));
+  // Older runners can omit the new diagnostic fields; a valid ACK still works.
+  f.env.UI_RUNNER.fetch = async () => Response.json({ status: 'ok', data: { accepted: true, batchId } }, { status: 202 });
+  await dispatchUiBatch(f.env, scope, batchId, { ...f.common, now: f.now(), log: () => { throw new Error('log sink failed'); } });
+  assert.equal(f.db.sqlite.prepare('SELECT last_error FROM ui_execution_dispatches WHERE batch_id=?').get(batchId).last_error, null);
+});
+
+test('dispatch authentication rejection and transport failure remain unavailable with existing backoff', async () => {
+  const f = await fixture(), first = await f.create({ ...f.input, api: null }), batchId = first.ui.batch.batchId, logs = [];
+  f.env.UI_RUNNER_DISPATCH_SECRET = 'dispatch-secret-for-local-tests-1234567890123456';
+  f.env.UI_RUNNER = { fetch: async () => Response.json({ status: 'error', code: 'UI_RUNNER_DISPATCH_UNAUTHORIZED' }, { status: 401 }) };
+  const dispatch = () => dispatchUiBatch(f.env, scope, batchId, { ...f.common, now: f.now(), log: entry => logs.push(entry) });
+  assert.deepEqual(await dispatch(), { accepted: false, code: 'UI_RUNNER_DISPATCH_UNAUTHORIZED' });
+  let row = f.db.sqlite.prepare('SELECT * FROM ui_execution_dispatches WHERE batch_id=?').get(batchId);
+  assert.equal(row.status, 'UNAVAILABLE'); assert.equal(row.last_error, 'UI_RUNNER_DISPATCH_UNAUTHORIZED');
+  assert.equal(row.next_attempt_at, f.now() + 10000);
+  f.advance(10000);
+  f.env.UI_RUNNER.fetch = async () => { throw new Error('transport ' + f.token); };
+  assert.deepEqual(await dispatch(), { accepted: false, code: 'UI_RUNNER_DISPATCH_UNAVAILABLE' });
+  row = f.db.sqlite.prepare('SELECT * FROM ui_execution_dispatches WHERE batch_id=?').get(batchId);
+  assert.equal(row.status, 'UNAVAILABLE'); assert.equal(row.last_error, 'UI_RUNNER_DISPATCH_UNAVAILABLE');
+  assert.equal(row.next_attempt_at, f.now() + 20000); assert.equal(logs.length, 0);
+  assert.equal(f.db.sqlite.prepare('SELECT COUNT(claimed_at) AS n FROM ui_execution_items').get().n, 0);
+});
+
+test('missing execution source secret fails after claim and never falls back to the test-design secret', async () => {
+  const f = await fixture(), first = await f.create({ ...f.input, api: null }), batchId = first.ui.batch.batchId;
+  let sourceCalls = 0;
+  f.env.UI_TEST_DESIGN_SECRET = 'test-design-secret-must-not-authorize-execution-123456';
+  f.env.UI_SERVICE = { fetch: async () => { sourceCalls++; throw new Error('unexpected source request'); } };
+  const params = { surface: 'automation', projectId: scope.projectId, environmentId: scope.environmentId, resource: 'batches', batchId, action: 'claim' };
+  const request = body => new Request('https://qagent.invalid', { method: 'POST', headers: { Authorization: 'Bearer ' + f.token }, body: JSON.stringify(body) });
+  const claim = (await (await uiExecutions(request({ workerId: 'worker_test' }), f.env, params, f.uiDependencies)).json()).data.claim;
+  assert.ok(claim);
+  await assert.rejects(uiExecutions(request({ claimToken: claim.claimToken }), f.env, { ...params, action: 'source', itemId: claim.itemId }, f.uiDependencies),
+    { status: 503, code: 'UI_EXECUTION_SOURCE_NOT_CONFIGURED' });
+  assert.equal(sourceCalls, 0);
+  const item = f.db.sqlite.prepare('SELECT status,claimed_at FROM ui_execution_items WHERE item_id=?').get(claim.itemId);
+  assert.equal(item.status, 'RUNNING'); assert.ok(item.claimed_at > 0);
+});
+
 test('cron adopts prehosting batches and terminalizes expired ownership without ever requeueing Live', async () => {
   const f = await fixture(), first = await f.create({ ...f.input, api: null }), batchId = first.ui.batch.batchId;
   f.db.sqlite.prepare('DELETE FROM ui_execution_dispatches').run();

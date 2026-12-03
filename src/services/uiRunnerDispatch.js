@@ -42,6 +42,32 @@ export async function requestRunnerDispatch(env, scope, batchId, now = Date.now(
   finally { clearTimeout(timer); }
 }
 const safeCode = error => /^[A-Z0-9_]{1,128}$/.test(error?.code ?? '') ? error.code : 'UI_RUNNER_DISPATCH_UNAVAILABLE';
+const runnerPhases = new Set(['ACCEPTED', 'STARTING', 'RUNNING', 'RECOVERING', 'COMPLETED', 'CANCELLED']);
+const runnerStages = new Set(['CONTROLLER', 'GATEWAY_RECONCILIATION', 'CONTAINER_START', 'RUNTIME_STATUS', 'RUNTIME_RUN', 'RUNTIME_RECONCILIATION', 'CONTAINER_STOP', 'CONTAINER_MONITOR']);
+const runtimePhases = new Set(['IDLE', 'RUNNING', 'CANCELLING', 'COMPLETED', 'FAILED']);
+const gatewayTransports = new Set(['SERVICE_BINDING', 'PUBLIC_FETCH']);
+const validDiagnosticCode = value => typeof value === 'string' && /^[A-Z0-9_]{1,128}$/.test(value);
+function runnerReceiptDiagnostic(receipt, batchId) {
+  const lastError = receipt?.lastError == null ? null
+    : validDiagnosticCode(receipt.lastError) ? receipt.lastError : 'UI_RUNNER_HOSTING_UNAVAILABLE';
+  const details = receipt?.lastErrorDetails;
+  const lastErrorDetails = details && typeof details === 'object' && !Array.isArray(details) ? {
+    stage: runnerStages.has(details.stage) ? details.stage : null,
+    ...(Number.isInteger(details.httpStatus) && details.httpStatus >= 100 && details.httpStatus <= 599 ? { httpStatus: details.httpStatus } : {}),
+    ...(validDiagnosticCode(details.upstreamCode) ? { upstreamCode: details.upstreamCode } : {})
+  } : null;
+  return { event: 'ui.runner.dispatch.receipt', batchId,
+    phase: runnerPhases.has(receipt?.phase) ? receipt.phase : null,
+    stage: runnerStages.has(receipt?.stage) ? receipt.stage : null,
+    runtimePhase: runtimePhases.has(receipt?.runtimePhase) ? receipt.runtimePhase : null,
+    gatewayTransport: gatewayTransports.has(receipt?.gatewayTransport) ? receipt.gatewayTransport : null,
+    runnerAttempts: Number.isSafeInteger(receipt?.attempts) && receipt.attempts >= 0 ? receipt.attempts : null,
+    runtimeRunning: typeof receipt?.runtimeRunning === 'boolean' ? receipt.runtimeRunning : null, lastError, lastErrorDetails };
+}
+function logRunnerReceipt(entry, log = value => console.log(JSON.stringify(value))) {
+  // Diagnostics must never affect dispatch ownership or serialize raw receipts.
+  try { log(entry); } catch {}
+}
 export async function dispatchUiBatch(env, scope, batchId, overrides = {}) {
   const now = overrides.now ?? Date.now(), db = requireDataDb(env), repo = new UiExecutionRepository(env);
   try {
@@ -67,12 +93,17 @@ export async function dispatchUiBatch(env, scope, batchId, overrides = {}) {
     WHERE ${SCOPE} AND batch_id=? AND next_attempt_at<=? AND (lease_until IS NULL OR lease_until<=?) AND status<>'COMPLETE' RETURNING *`)
     .bind(token, now + 30000, now, ...scopeValues(scope), batchId, now, now).first();
   if (!owned) return { deferred: true };
-  let errorCode = null;
-  try { await (overrides.request ?? requestRunnerDispatch)(env, scope, batchId, now); }
+  let errorCode = null, receipt;
+  try { receipt = await (overrides.request ?? requestRunnerDispatch)(env, scope, batchId, now); }
   catch (error) { errorCode = safeCode(error); }
+  // An ACK confirms durable dispatch, even when the runner reports a failure
+  // starting compute or reaching the Gateway. Preserve that separate diagnostic
+  // without treating the accepted wakeup as a transport failure or retrying Live.
+  const diagnostic = errorCode ? null : runnerReceiptDiagnostic(receipt, batchId);
   const next = now + (errorCode ? Math.min(300000, 10000 * 2 ** Math.min(owned.attempts - 1, 5)) : 60000);
   await db.prepare(`UPDATE ui_execution_dispatches SET status=?,last_error=?,next_attempt_at=?,lease_until=NULL,lease_token=NULL,updated_at=? WHERE ${SCOPE} AND batch_id=? AND lease_token=?`)
-    .bind(errorCode ? 'UNAVAILABLE' : 'ACCEPTED', errorCode, next, now, ...scopeValues(scope), batchId, token).run();
+    .bind(errorCode ? 'UNAVAILABLE' : 'ACCEPTED', errorCode ?? diagnostic?.lastError ?? null, next, now, ...scopeValues(scope), batchId, token).run();
+  if (diagnostic) logRunnerReceipt(diagnostic, overrides.log);
   return { accepted: !errorCode, code: errorCode };
 }
 
