@@ -30,6 +30,10 @@
 		{
 			"binding": "UI_SERVICE",
 			"service": "qagent-ui"
+		},
+		{
+			"binding": "UI_RUNNER",
+			"service": "qagent-ui-runner"
 		}
 	],
 	"queues": {
